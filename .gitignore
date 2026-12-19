@@ -20,3 +20,4 @@ appsettings.Development.json
 .idea/
 .vscode/
 *.swp
+*.bak
