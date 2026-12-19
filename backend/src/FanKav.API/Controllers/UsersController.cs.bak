@@ -1,0 +1,302 @@
+﻿using System.Security.Claims;
+using FanKav.Application.DTOs.Users;
+using FanKav.Application.Interfaces;
+using FanKav.Domain.Entities;
+using FanKav.Infrastructure.Identity;
+using FluentValidation;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+
+namespace FanKav.API.Controllers;
+
+[ApiController]
+[Route("api/users")]
+[Authorize]
+public class UsersController : ControllerBase
+{
+    private readonly UserManager<ApplicationUser> _userManager;
+    private readonly RoleManager<IdentityRole> _roleManager;
+    private readonly ApplicationDbContext _db;
+    private readonly IImageService _imageService;
+    private readonly IValidator<UpdateProfileRequest> _profileValidator;
+    private readonly IValidator<CreateUserRequest> _createValidator;
+
+    public UsersController(
+        UserManager<ApplicationUser> userManager,
+        RoleManager<IdentityRole> roleManager,
+        ApplicationDbContext db,
+        IImageService imageService,
+        IValidator<UpdateProfileRequest> profileValidator,
+        IValidator<CreateUserRequest> createValidator)
+    {
+        _userManager = userManager;
+        _roleManager = roleManager;
+        _db = db;
+        _imageService = imageService;
+        _profileValidator = profileValidator;
+        _createValidator = createValidator;
+    }
+
+    // ==================== Admin-only ====================
+
+    [HttpGet]
+    [Authorize(Roles = "Admin")]
+    public async Task<ActionResult<IEnumerable<UserListItemDto>>> List(
+        [FromQuery] string? search,
+        [FromQuery] int page = 1,
+        [FromQuery] int pageSize = 20)
+    {
+        if (page < 1) page = 1;
+        if (pageSize < 1 || pageSize > 100) pageSize = 20;
+
+        var query = _userManager.Users.AsQueryable();
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var s = search.Trim().ToLower();
+            query = query.Where(u =>
+                u.Email!.ToLower().Contains(s) ||
+                u.FirstName.ToLower().Contains(s) ||
+                u.LastName.ToLower().Contains(s) ||
+                (u.PhoneNumber != null && u.PhoneNumber.Contains(s)));
+        }
+
+        var users = await query
+            .OrderByDescending(u => u.CreatedAt)
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
+            .ToListAsync();
+
+        var result = new List<UserListItemDto>();
+        foreach (var u in users)
+        {
+            var roles = await _userManager.GetRolesAsync(u);
+            result.Add(ToDto(u, roles));
+        }
+
+        return Ok(result);
+    }
+
+    [HttpGet("{id}")]
+    [Authorize(Roles = "Admin")]
+    public async Task<ActionResult<UserListItemDto>> Get(string id)
+    {
+        var user = await _userManager.FindByIdAsync(id);
+        if (user is null) return NotFound();
+        var roles = await _userManager.GetRolesAsync(user);
+        return Ok(ToDto(user, roles));
+    }
+
+    [HttpPost]
+    [Authorize(Roles = "Admin")]
+    public async Task<ActionResult<UserListItemDto>> Create(CreateUserRequest request)
+    {
+        var validation = await _createValidator.ValidateAsync(request);
+        if (!validation.IsValid)
+            return BadRequest(new { errors = validation.Errors.Select(e => e.ErrorMessage) });
+
+        if (!await _roleManager.RoleExistsAsync(request.Role))
+            return BadRequest(new { message = $"نقش '{request.Role}' وجود ندارد" });
+
+        var user = new ApplicationUser
+        {
+            UserName = request.Email,
+            Email = request.Email,
+            FirstName = request.FirstName,
+            LastName = request.LastName,
+            PhoneNumber = request.PhoneNumber,
+            EmailConfirmed = true
+        };
+
+        var result = await _userManager.CreateAsync(user, request.Password);
+        if (!result.Succeeded)
+            return BadRequest(new { errors = result.Errors.Select(e => e.Description) });
+
+        await _userManager.AddToRoleAsync(user, request.Role);
+        return CreatedAtAction(nameof(Get), new { id = user.Id },
+            ToDto(user, new List<string> { request.Role }));
+    }
+
+    [HttpPut("{id}")]
+    [Authorize(Roles = "Admin")]
+    public async Task<IActionResult> Update(string id, UpdateUserRequest request)
+    {
+        var user = await _userManager.FindByIdAsync(id);
+        if (user is null) return NotFound();
+
+        user.FirstName = request.FirstName;
+        user.LastName = request.LastName;
+        user.PhoneNumber = request.PhoneNumber;
+
+        // Email change
+        if (!string.Equals(user.Email, request.Email, StringComparison.OrdinalIgnoreCase))
+        {
+            var emailResult = await _userManager.SetEmailAsync(user, request.Email);
+            if (!emailResult.Succeeded)
+                return BadRequest(new { errors = emailResult.Errors.Select(e => e.Description) });
+            user.UserName = request.Email;
+        }
+
+        var updateResult = await _userManager.UpdateAsync(user);
+        if (!updateResult.Succeeded)
+            return BadRequest(new { errors = updateResult.Errors.Select(e => e.Description) });
+
+        var currentRoles = await _userManager.GetRolesAsync(user);
+        if (!currentRoles.Contains(request.Role))
+        {
+            await _userManager.RemoveFromRolesAsync(user, currentRoles);
+            if (await _roleManager.RoleExistsAsync(request.Role))
+                await _userManager.AddToRoleAsync(user, request.Role);
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.NewPassword))
+        {
+            var token = await _userManager.GeneratePasswordResetTokenAsync(user);
+            var passResult = await _userManager.ResetPasswordAsync(user, token, request.NewPassword);
+            if (!passResult.Succeeded)
+                return BadRequest(new { errors = passResult.Errors.Select(e => e.Description) });
+        }
+
+        return NoContent();
+    }
+
+    [HttpDelete("{id}")]
+    [Authorize(Roles = "Admin")]
+    public async Task<IActionResult> Delete(string id)
+    {
+        var user = await _userManager.FindByIdAsync(id);
+        if (user is null) return NotFound();
+
+        if (user.Id == User.FindFirstValue(ClaimTypes.NameIdentifier) ||
+            user.Id == User.FindFirstValue("sub"))
+            return BadRequest(new { message = "نمی‌توانید حساب خود را حذف کنید" });
+
+        await _userManager.DeleteAsync(user);
+        return NoContent();
+    }
+
+    [HttpPost("{id}/avatar")]
+    [Authorize(Roles = "Admin")]
+    public async Task<IActionResult> UploadAvatar(string id, IFormFile file)
+    {
+        var user = await _userManager.FindByIdAsync(id);
+        if (user is null) return NotFound();
+
+        try
+        {
+            var path = await _imageService.SaveAvatarAsync(user.Id, file);
+            user.AvatarUrl = path;
+            await _userManager.UpdateAsync(user);
+            return Ok(new { avatarUrl = path });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+    }
+
+    [HttpDelete("{id}/avatar")]
+    [Authorize(Roles = "Admin")]
+    public async Task<IActionResult> DeleteAvatar(string id)
+    {
+        var user = await _userManager.FindByIdAsync(id);
+        if (user is null) return NotFound();
+
+        await _imageService.DeleteAvatarAsync(user.Id);
+        user.AvatarUrl = null;
+        await _userManager.UpdateAsync(user);
+
+        return NoContent();
+    }
+
+    // ==================== Self (any role) — مسیر profile ====================
+
+    [HttpGet("profile")]
+    public async Task<ActionResult<UserListItemDto>> GetMe()
+    {
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (userId is null) return Unauthorized();
+
+        var user = await _userManager.FindByIdAsync(userId);
+        if (user is null) return Unauthorized();
+
+        var roles = await _userManager.GetRolesAsync(user);
+        return Ok(ToDto(user, roles));
+    }
+
+    [HttpPut("profile")]
+    public async Task<IActionResult> UpdateMyProfile(UpdateProfileRequest request)
+    {
+        var validation = await _profileValidator.ValidateAsync(request);
+        if (!validation.IsValid)
+            return BadRequest(new { errors = validation.Errors.Select(e => e.ErrorMessage) });
+
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (userId is null) return Unauthorized();
+
+        var user = await _userManager.FindByIdAsync(userId);
+        if (user is null) return Unauthorized();
+
+        user.FirstName = request.FirstName;
+        user.LastName = request.LastName;
+        user.PhoneNumber = request.PhoneNumber;
+
+        if (!string.Equals(user.Email, request.Email, StringComparison.OrdinalIgnoreCase))
+        {
+            var emailResult = await _userManager.SetEmailAsync(user, request.Email);
+            if (!emailResult.Succeeded)
+                return BadRequest(new { errors = emailResult.Errors.Select(e => e.Description) });
+            user.UserName = request.Email;
+        }
+
+        var updateResult = await _userManager.UpdateAsync(user);
+        if (!updateResult.Succeeded)
+            return BadRequest(new { errors = updateResult.Errors.Select(e => e.Description) });
+
+        return NoContent();
+    }
+
+    [HttpPost("profile/avatar")]
+    public async Task<IActionResult> UploadMyAvatar(IFormFile file)
+    {
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (userId is null) return Unauthorized();
+
+        var user = await _userManager.FindByIdAsync(userId);
+        if (user is null) return Unauthorized();
+
+        try
+        {
+            var path = await _imageService.SaveAvatarAsync(user.Id, file);
+            user.AvatarUrl = path;
+            await _userManager.UpdateAsync(user);
+            return Ok(new { avatarUrl = path });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+    }
+
+    [HttpDelete("profile/avatar")]
+    public async Task<IActionResult> DeleteMyAvatar()
+    {
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (userId is null) return Unauthorized();
+
+        var user = await _userManager.FindByIdAsync(userId);
+        if (user is null) return Unauthorized();
+
+        await _imageService.DeleteAvatarAsync(user.Id);
+        user.AvatarUrl = null;
+        await _userManager.UpdateAsync(user);
+
+        return NoContent();
+    }
+
+    private static UserListItemDto ToDto(ApplicationUser u, IList<string> roles) =>
+        new(u.Id, u.Email ?? "", u.FullName, u.AvatarUrl, u.PhoneNumber,
+            roles, u.CreatedAt, u.LastLoginAt);
+}

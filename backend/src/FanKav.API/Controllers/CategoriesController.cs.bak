@@ -1,0 +1,103 @@
+﻿using FanKav.Application.DTOs.Categories;
+using FanKav.Domain.Entities;
+using FanKav.Infrastructure.Identity;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+
+namespace FanKav.API.Controllers;
+
+[ApiController]
+[Route("api/categories")]
+[Authorize(Roles = "Admin")]
+public class CategoriesController : ControllerBase
+{
+    private readonly ApplicationDbContext _db;
+
+    public CategoriesController(ApplicationDbContext db)
+    {
+        _db = db;
+    }
+
+    [HttpGet]
+    public async Task<ActionResult<IEnumerable<CategoryDto>>> List()
+    {
+        var categories = await _db.Categories
+            .OrderBy(c => c.Name)
+            .Select(c => new CategoryDto(
+                c.Id,
+                c.Name,
+                c.Description,
+                c.Color,
+                c.CreatedAt,
+                c.Projects.Count(p => !p.IsDeleted)))
+            .ToListAsync();
+
+        return Ok(categories);
+    }
+
+    [HttpGet("{id}")]
+    public async Task<ActionResult<CategoryDto>> Get(Guid id)
+    {
+        var category = await _db.Categories
+            .Where(c => c.Id == id)
+            .Select(c => new CategoryDto(
+                c.Id,
+                c.Name,
+                c.Description,
+                c.Color,
+                c.CreatedAt,
+                c.Projects.Count(p => !p.IsDeleted)))
+            .FirstOrDefaultAsync();
+
+        if (category is null) return NotFound();
+        return Ok(category);
+    }
+
+    [HttpPost]
+    public async Task<ActionResult<CategoryDto>> Create(CreateCategoryRequest request)
+    {
+        var category = new Category
+        {
+            Name = request.Name.Trim(),
+            Description = request.Description?.Trim(),
+            Color = request.Color
+        };
+
+        _db.Categories.Add(category);
+        await _db.SaveChangesAsync();
+
+        return CreatedAtAction(nameof(Get), new { id = category.Id },
+            new CategoryDto(category.Id, category.Name, category.Description, category.Color, category.CreatedAt, 0));
+    }
+
+    [HttpPut("{id}")]
+    public async Task<IActionResult> Update(Guid id, UpdateCategoryRequest request)
+    {
+        var category = await _db.Categories.FirstOrDefaultAsync(c => c.Id == id);
+        if (category is null) return NotFound();
+
+        category.Name = request.Name.Trim();
+        category.Description = request.Description?.Trim();
+        category.Color = request.Color;
+
+        await _db.SaveChangesAsync();
+        return NoContent();
+    }
+
+    [HttpDelete("{id}")]
+    public async Task<IActionResult> Delete(Guid id)
+    {
+        var category = await _db.Categories.FirstOrDefaultAsync(c => c.Id == id);
+        if (category is null) return NotFound();
+
+        var hasProjects = await _db.Projects.AnyAsync(p => p.CategoryId == id && !p.IsDeleted);
+        if (hasProjects)
+            return BadRequest(new { message = "این دسته‌بندی دارای پروژه است و قابل حذف نیست" });
+
+        category.IsDeleted = true;
+        category.DeletedAt = DateTime.UtcNow;
+        await _db.SaveChangesAsync();
+        return NoContent();
+    }
+}

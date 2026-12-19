@@ -1,0 +1,155 @@
+﻿using System.Security.Claims;
+using FanKav.Application.DTOs.Auth;
+using FanKav.Application.Interfaces;
+using FanKav.Domain.Entities;
+using FanKav.Infrastructure.Identity;
+using FluentValidation;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.EntityFrameworkCore;
+
+namespace FanKav.API.Controllers;
+
+[ApiController]
+[Route("api/auth")]
+public class AuthController : ControllerBase
+{
+    private readonly UserManager<ApplicationUser> _userManager;
+    private readonly ApplicationDbContext _db;
+    private readonly ITokenService _tokenService;
+    private readonly IConfiguration _config;
+    private readonly IValidator<LoginRequest> _loginValidator;
+    private readonly IValidator<ChangePasswordRequest> _changePasswordValidator;
+
+    public AuthController(
+        UserManager<ApplicationUser> userManager,
+        ApplicationDbContext db,
+        ITokenService tokenService,
+        IConfiguration config,
+        IValidator<LoginRequest> loginValidator,
+        IValidator<ChangePasswordRequest> changePasswordValidator)
+    {
+        _userManager = userManager;
+        _db = db;
+        _tokenService = tokenService;
+        _config = config;
+        _loginValidator = loginValidator;
+        _changePasswordValidator = changePasswordValidator;
+    }
+
+    [HttpPost("login")]
+    [AllowAnonymous]
+    [EnableRateLimiting("login")]
+    public async Task<ActionResult<AuthResponse>> Login(LoginRequest request)
+    {
+        var validation = await _loginValidator.ValidateAsync(request);
+        if (!validation.IsValid)
+            return BadRequest(new { errors = validation.Errors.Select(e => e.ErrorMessage) });
+
+        var user = await _userManager.FindByEmailAsync(request.Email);
+        if (user is null || !await _userManager.CheckPasswordAsync(user, request.Password))
+            return Unauthorized(new { message = "ایمیل یا رمز عبور اشتباه است" });
+
+        return await IssueTokens(user);
+    }
+
+    [HttpPost("refresh")]
+    [AllowAnonymous]
+    public async Task<ActionResult<AuthResponse>> Refresh(RefreshRequest request)
+    {
+        var hash = _tokenService.HashToken(request.RefreshToken);
+        var stored = await _db.RefreshTokens
+            .Include(t => t.User)
+            .FirstOrDefaultAsync(t => t.TokenHash == hash);
+
+        if (stored is null || !stored.IsActive)
+            return Unauthorized(new { message = "Refresh token نامعتبر است" });
+
+        stored.RevokedAt = DateTime.UtcNow;
+        stored.RevokedByIp = HttpContext.Connection.RemoteIpAddress?.ToString();
+
+        return await IssueTokens(stored.User, stored);
+    }
+
+    [HttpPost("logout")]
+    [Authorize]
+    public async Task<IActionResult> Logout(RefreshRequest request)
+    {
+        var hash = _tokenService.HashToken(request.RefreshToken);
+        var stored = await _db.RefreshTokens.FirstOrDefaultAsync(t => t.TokenHash == hash);
+        if (stored is not null && stored.IsActive)
+        {
+            stored.RevokedAt = DateTime.UtcNow;
+            stored.RevokedByIp = HttpContext.Connection.RemoteIpAddress?.ToString();
+            await _db.SaveChangesAsync();
+        }
+        return NoContent();
+    }
+
+    [HttpPost("change-password")]
+    [Authorize]
+    public async Task<IActionResult> ChangePassword(ChangePasswordRequest request)
+    {
+        var validation = await _changePasswordValidator.ValidateAsync(request);
+        if (!validation.IsValid)
+            return BadRequest(new { errors = validation.Errors.Select(e => e.ErrorMessage) });
+
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (userId is null) return Unauthorized();
+
+        var user = await _userManager.FindByIdAsync(userId);
+        if (user is null) return Unauthorized();
+
+        var result = await _userManager.ChangePasswordAsync(user, request.CurrentPassword, request.NewPassword);
+        if (!result.Succeeded)
+            return BadRequest(new { errors = result.Errors.Select(e => e.Description) });
+
+        var active = await _db.RefreshTokens
+            .Where(t => t.UserId == userId && t.RevokedAt == null && t.ExpiresAt > DateTime.UtcNow)
+            .ToListAsync();
+        foreach (var t in active)
+        {
+            t.RevokedAt = DateTime.UtcNow;
+            t.RevokedByIp = HttpContext.Connection.RemoteIpAddress?.ToString();
+        }
+        await _db.SaveChangesAsync();
+
+        return NoContent();
+    }
+
+    private async Task<ActionResult<AuthResponse>> IssueTokens(ApplicationUser user, RefreshToken? oldToken = null)
+    {
+        var roles = await _userManager.GetRolesAsync(user);
+        var accessToken = _tokenService.GenerateAccessToken(user, roles);
+        var refreshToken = _tokenService.GenerateRefreshToken();
+        var refreshHash = _tokenService.HashToken(refreshToken);
+
+        var days = double.Parse(_config["Jwt:RefreshTokenDays"] ?? "7", System.Globalization.CultureInfo.InvariantCulture);
+        var refreshEntity = new RefreshToken
+        {
+            UserId = user.Id,
+            TokenHash = refreshHash,
+            ExpiresAt = DateTime.UtcNow.AddDays(days),
+            CreatedByIp = HttpContext.Connection.RemoteIpAddress?.ToString()
+        };
+        _db.RefreshTokens.Add(refreshEntity);
+
+        if (oldToken is not null)
+            oldToken.ReplacedByTokenHash = refreshHash;
+
+        user.LastLoginAt = DateTime.UtcNow;
+        await _db.SaveChangesAsync();
+
+        var minutes = int.Parse(_config["Jwt:AccessTokenMinutes"] ?? "30");
+
+        return Ok(new AuthResponse(
+            accessToken,
+            refreshToken,
+            DateTime.UtcNow.AddMinutes(minutes),
+            new UserInfo(user.Id, user.Email ?? "", user.FullName, user.AvatarUrl, roles.ToList())
+        ));
+    }
+}
+

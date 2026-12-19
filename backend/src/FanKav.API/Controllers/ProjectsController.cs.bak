@@ -1,0 +1,355 @@
+﻿using System.Security.Claims;
+using FanKav.Application.DTOs.Projects;
+using FanKav.Domain.Entities;
+using Enums = FanKav.Domain.Enums;
+using FanKav.Infrastructure.Identity;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+
+namespace FanKav.API.Controllers;
+
+[ApiController]
+[Route("api/projects")]
+[Authorize]
+public class ProjectsController : ControllerBase
+{
+    private readonly ApplicationDbContext _db;
+    private readonly UserManager<ApplicationUser> _userManager;
+
+    public ProjectsController(ApplicationDbContext db, UserManager<ApplicationUser> userManager)
+    {
+        _db = db;
+        _userManager = userManager;
+    }
+
+    [HttpGet]
+    public async Task<ActionResult<IEnumerable<ProjectDto>>> List(
+        [FromQuery] Guid? categoryId,
+        [FromQuery] string? search)
+    {
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (userId is null) return Unauthorized();
+
+        var isAdmin = User.IsInRole("Admin");
+
+        var query = _db.Projects.AsQueryable();
+
+        if (!isAdmin)
+            query = query.Where(p => p.Members.Any(m => m.UserId == userId));
+
+        if (categoryId.HasValue)
+            query = query.Where(p => p.CategoryId == categoryId.Value);
+
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var s = search.Trim().ToLower();
+            query = query.Where(p => p.Name.ToLower().Contains(s));
+        }
+
+        var projects = await query
+            .OrderByDescending(p => p.CreatedAt)
+            .Select(p => new ProjectDto(
+                p.Id,
+                p.Name,
+                p.Description,
+                p.Color,
+                p.CategoryId,
+                p.Category.Name,
+                p.StartDate,
+                p.DueDate,
+                p.CreatedById,
+                p.CreatedBy.FirstName + " " + p.CreatedBy.LastName,
+                p.CreatedAt,
+                p.Members.Count,
+                p.Tasks.Count(t => !t.IsDeleted)))
+            .ToListAsync();
+
+        return Ok(projects);
+    }
+
+    [HttpGet("{id}")]
+    public async Task<ActionResult<ProjectDto>> Get(Guid id)
+    {
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (userId is null) return Unauthorized();
+
+        var isAdmin = User.IsInRole("Admin");
+
+        var project = await _db.Projects
+            .Where(p => p.Id == id && (isAdmin || p.Members.Any(m => m.UserId == userId)))
+            .Select(p => new ProjectDto(
+                p.Id,
+                p.Name,
+                p.Description,
+                p.Color,
+                p.CategoryId,
+                p.Category.Name,
+                p.StartDate,
+                p.DueDate,
+                p.CreatedById,
+                p.CreatedBy.FirstName + " " + p.CreatedBy.LastName,
+                p.CreatedAt,
+                p.Members.Count,
+                p.Tasks.Count(t => !t.IsDeleted)))
+            .FirstOrDefaultAsync();
+
+        if (project is null) return NotFound();
+        return Ok(project);
+    }
+
+    [HttpPost]
+    [Authorize(Roles = "Admin")]
+    public async Task<ActionResult<ProjectDto>> Create(CreateProjectRequest request)
+    {
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (userId is null) return Unauthorized();
+
+        var categoryExists = await _db.Categories.AnyAsync(c => c.Id == request.CategoryId);
+        if (!categoryExists)
+            return BadRequest(new { message = "دسته‌بندی انتخاب‌شده وجود ندارد" });
+
+        var project = new Project
+        {
+            Name = request.Name.Trim(),
+            Description = request.Description?.Trim(),
+            Color = request.Color,
+            CategoryId = request.CategoryId,
+            StartDate = request.StartDate,
+            DueDate = request.DueDate,
+            CreatedById = userId
+        };
+
+        // سازنده به‌طور خودکار Manager می‌شه
+        project.Members.Add(new ProjectMember
+        {
+            UserId = userId,
+            Role = Enums.ProjectRole.Manager
+        });
+
+        // برد پیش‌فرض با ستون‌های استاندارد
+        var defaultBoard = new Board { Name = "برد اصلی", IsDefault = true };
+        var defaultColumns = new[]
+        {
+            ("در انتظار شروع", 0, Enums.TaskStatus.Backlog),
+            ("برای انجام", 1, Enums.TaskStatus.Todo),
+            ("در حال انجام", 2, Enums.TaskStatus.InProgress),
+            ("در انتظار بررسی", 3, Enums.TaskStatus.InReview),
+            ("مسدود شده", 4, Enums.TaskStatus.Blocked),
+            ("تکمیل شده", 5, Enums.TaskStatus.Done),
+            ("لغو شده", 6, Enums.TaskStatus.Cancelled),
+        };
+        foreach (var (name, order, status) in defaultColumns)
+        {
+            defaultBoard.Columns.Add(new BoardColumn
+            {
+                Name = name,
+                Order = order,
+                Status = status
+            });
+        }
+        project.Boards.Add(defaultBoard);
+
+        _db.Projects.Add(project);
+        await _db.SaveChangesAsync();
+
+        return CreatedAtAction(nameof(Get), new { id = project.Id },
+            new ProjectDto(
+                project.Id,
+                project.Name,
+                project.Description,
+                project.Color,
+                project.CategoryId,
+                "",
+                project.StartDate,
+                project.DueDate,
+                project.CreatedById,
+                "",
+                project.CreatedAt,
+                project.Members.Count,
+                0));
+    }
+
+    [HttpPut("{id}")]
+    public async Task<IActionResult> Update(Guid id, UpdateProjectRequest request)
+    {
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (userId is null) return Unauthorized();
+
+        var isAdmin = User.IsInRole("Admin");
+
+        var project = await _db.Projects
+            .Include(p => p.Members)
+            .FirstOrDefaultAsync(p => p.Id == id);
+
+        if (project is null) return NotFound();
+
+        // فقط Admin یا Manager پروژه
+        if (!isAdmin && !project.Members.Any(m => m.UserId == userId && m.Role == Enums.ProjectRole.Manager))
+            return Forbid();
+
+        var categoryExists = await _db.Categories.AnyAsync(c => c.Id == request.CategoryId);
+        if (!categoryExists)
+            return BadRequest(new { message = "دسته‌بندی انتخاب‌شده وجود ندارد" });
+
+        project.Name = request.Name.Trim();
+        project.Description = request.Description?.Trim();
+        project.Color = request.Color;
+        project.CategoryId = request.CategoryId;
+        project.StartDate = request.StartDate;
+        project.DueDate = request.DueDate;
+
+        await _db.SaveChangesAsync();
+        return NoContent();
+    }
+
+    [HttpDelete("{id}")]
+    [Authorize(Roles = "Admin")]
+    public async Task<IActionResult> Delete(Guid id)
+    {
+        var project = await _db.Projects.FirstOrDefaultAsync(p => p.Id == id);
+        if (project is null) return NotFound();
+
+        project.IsDeleted = true;
+        project.DeletedAt = DateTime.UtcNow;
+        await _db.SaveChangesAsync();
+        return NoContent();
+    }
+
+    // ==================== Members ====================
+
+    [HttpGet("{id}/members")]
+    public async Task<ActionResult<IEnumerable<ProjectMemberDto>>> GetMembers(Guid id)
+    {
+        var project = await _db.Projects.FirstOrDefaultAsync(p => p.Id == id);
+        if (project is null) return NotFound();
+
+        var members = await _db.ProjectMembers
+            .Where(m => m.ProjectId == id)
+            .OrderBy(m => m.Role)
+            .Select(m => new ProjectMemberDto(
+                m.Id,
+                m.UserId,
+                m.User.FirstName + " " + m.User.LastName,
+                m.User.Email ?? "",
+                m.User.AvatarUrl,
+                m.Role,
+                m.JoinedAt))
+            .ToListAsync();
+
+        return Ok(members);
+    }
+
+    [HttpPost("{id}/members")]
+    public async Task<ActionResult<ProjectMemberDto>> AddMember(Guid id, AddProjectMemberRequest request)
+    {
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (userId is null) return Unauthorized();
+
+        var isAdmin = User.IsInRole("Admin");
+
+        var project = await _db.Projects
+            .Include(p => p.Members)
+            .FirstOrDefaultAsync(p => p.Id == id);
+
+        if (project is null) return NotFound();
+
+        if (!isAdmin && !project.Members.Any(m => m.UserId == userId && m.Role == Enums.ProjectRole.Manager))
+            return Forbid();
+
+        var user = await _userManager.FindByIdAsync(request.UserId);
+        if (user is null)
+            return BadRequest(new { message = "کاربر انتخابی وجود ندارد" });
+
+        if (project.Members.Any(m => m.UserId == request.UserId))
+            return BadRequest(new { message = "این کاربر قبلاً عضو این پروژه است" });
+
+        var member = new ProjectMember
+        {
+            ProjectId = id,
+            UserId = request.UserId,
+            Role = request.Role
+        };
+
+        _db.ProjectMembers.Add(member);
+        await _db.SaveChangesAsync();
+
+        return Ok(new ProjectMemberDto(
+            member.Id,
+            member.UserId,
+            user.FirstName + " " + user.LastName,
+            user.Email ?? "",
+            user.AvatarUrl,
+            member.Role,
+            member.JoinedAt));
+    }
+
+    [HttpPut("{id}/members/{memberId}")]
+    public async Task<IActionResult> UpdateMemberRole(Guid id, Guid memberId, [FromBody] Enums.ProjectRole role)
+    {
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (userId is null) return Unauthorized();
+
+        var isAdmin = User.IsInRole("Admin");
+
+        var project = await _db.Projects
+            .Include(p => p.Members)
+            .FirstOrDefaultAsync(p => p.Id == id);
+
+        if (project is null) return NotFound();
+
+        if (!isAdmin && !project.Members.Any(m => m.UserId == userId && m.Role == Enums.ProjectRole.Manager))
+            return Forbid();
+
+        var member = project.Members.FirstOrDefault(m => m.Id == memberId);
+        if (member is null) return NotFound();
+
+        // حداقل یک Manager باید بمونه
+        if (member.Role == Enums.ProjectRole.Manager && role != Enums.ProjectRole.Manager)
+        {
+            var managerCount = project.Members.Count(m => m.Role == Enums.ProjectRole.Manager);
+            if (managerCount <= 1)
+                return BadRequest(new { message = "حداقل یک مدیر در پروژه باید باقی بماند" });
+        }
+
+        member.Role = role;
+        await _db.SaveChangesAsync();
+        return NoContent();
+    }
+
+    [HttpDelete("{id}/members/{memberId}")]
+    public async Task<IActionResult> RemoveMember(Guid id, Guid memberId)
+    {
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (userId is null) return Unauthorized();
+
+        var isAdmin = User.IsInRole("Admin");
+
+        var project = await _db.Projects
+            .Include(p => p.Members)
+            .FirstOrDefaultAsync(p => p.Id == id);
+
+        if (project is null) return NotFound();
+
+        if (!isAdmin && !project.Members.Any(m => m.UserId == userId && m.Role == Enums.ProjectRole.Manager))
+            return Forbid();
+
+        var member = project.Members.FirstOrDefault(m => m.Id == memberId);
+        if (member is null) return NotFound();
+
+        // حداقل یک Manager باید بمونه
+        if (member.Role == Enums.ProjectRole.Manager)
+        {
+            var managerCount = project.Members.Count(m => m.Role == Enums.ProjectRole.Manager);
+            if (managerCount <= 1)
+                return BadRequest(new { message = "حداقل یک مدیر در پروژه باید باقی بماند" });
+        }
+
+        _db.ProjectMembers.Remove(member);
+        await _db.SaveChangesAsync();
+        return NoContent();
+    }
+}
+
+

@@ -1,0 +1,21 @@
+﻿import { createBrowserRouter, Navigate } from 'react-router-dom'
+import PublicLayout from '@/layouts/PublicLayout'
+import DashboardLayout from '@/layouts/DashboardLayout'
+import HomePage from '@/features/home/pages/HomePage'
+import DashboardPage from '@/features/dashboard/pages/DashboardPage'
+
+export const router = createBrowserRouter([
+  {
+    element: <PublicLayout />,
+    children: [
+      { path: '/', element: <HomePage /> },
+    ],
+  },
+  {
+    element: <DashboardLayout />,
+    children: [
+      { path: '/dashboard', element: <DashboardPage /> },
+    ],
+  },
+  { path: '*', element: <Navigate to="/" replace /> },
+])

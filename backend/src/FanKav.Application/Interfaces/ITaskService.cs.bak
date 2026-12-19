@@ -1,0 +1,38 @@
+﻿using Enums = FanKav.Domain.Enums;
+using FanKav.Application.DTOs.Tasks;
+
+namespace FanKav.Application.Interfaces;
+
+public interface ITaskService
+{
+    Task<List<TaskListItemDto>> ListAsync(
+        string userId, bool isAdmin,
+        Guid? projectId, Enums.TaskStatus? status, Enums.TaskPriority? priority,
+        string? assigneeId, string? search, bool? overdueOnly,
+        int page, int pageSize);
+
+    Task<TaskDetailDto?> GetAsync(Guid id, string userId, bool isAdmin);
+
+    Task<Guid> CreateAsync(string userId, bool isAdmin, CreateTaskRequest request);
+
+    Task UpdateAsync(Guid id, string userId, bool isAdmin, UpdateTaskRequest request);
+
+    Task ChangeStatusAsync(Guid id, string userId, bool isAdmin, ChangeTaskStatusRequest request);
+
+    Task DeleteAsync(Guid id, string userId, bool isAdmin);
+
+    // ===== Checklist =====
+    Task<TaskChecklistItemDto> AddChecklistItemAsync(Guid taskId, string userId, bool isAdmin, AddChecklistItemRequest request);
+    Task ToggleChecklistItemAsync(Guid taskId, Guid itemId, string userId, bool isAdmin, ToggleChecklistItemRequest request);
+    Task DeleteChecklistItemAsync(Guid taskId, Guid itemId, string userId, bool isAdmin);
+
+    // ===== Comments =====
+    Task<TaskCommentDto> AddCommentAsync(Guid taskId, string userId, bool isAdmin, AddCommentRequest request);
+    Task UpdateCommentAsync(Guid taskId, Guid commentId, string userId, bool isAdmin, UpdateCommentRequest request);
+    Task DeleteCommentAsync(Guid taskId, Guid commentId, string userId, bool isAdmin);
+
+    // ===== Attachments =====
+    Task<TaskAttachmentDto> AddAttachmentAsync(Guid taskId, string userId, bool isAdmin, Stream fileStream, string fileName, string contentType, long fileSize);
+    Task DeleteAttachmentAsync(Guid taskId, Guid attachmentId, string userId, bool isAdmin);
+    Task<(string FilePath, string FileName, string ContentType)?> GetAttachmentAsync(Guid taskId, Guid attachmentId, string userId, bool isAdmin);
+}

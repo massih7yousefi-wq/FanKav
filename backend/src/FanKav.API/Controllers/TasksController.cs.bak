@@ -1,0 +1,262 @@
+﻿using System.Security.Claims;
+using Enums = FanKav.Domain.Enums;
+using FanKav.Application.DTOs.Tasks;
+using FanKav.Application.Interfaces;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+
+namespace FanKav.API.Controllers;
+
+[ApiController]
+[Route("api/tasks")]
+[Authorize]
+public class TasksController : ControllerBase
+{
+    private readonly ITaskService _taskService;
+
+    public TasksController(ITaskService taskService)
+    {
+        _taskService = taskService;
+    }
+
+    private string? CurrentUserId =>
+        User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+
+    private bool IsAdmin => User.IsInRole("Admin");
+
+    // ==================== CRUD ====================
+
+    [HttpGet]
+    public async Task<ActionResult<IEnumerable<TaskListItemDto>>> List(
+        [FromQuery] Guid? projectId,
+        [FromQuery] Enums.TaskStatus? status,
+        [FromQuery] Enums.TaskPriority? priority,
+        [FromQuery] string? assigneeId,
+        [FromQuery] string? search,
+        [FromQuery] bool? overdueOnly,
+        [FromQuery] int page = 1,
+        [FromQuery] int pageSize = 50)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+
+        var tasks = await _taskService.ListAsync(
+            userId, IsAdmin, projectId, status, priority, assigneeId, search, overdueOnly, page, pageSize);
+        return Ok(tasks);
+    }
+
+    [HttpGet("{id}")]
+    public async Task<ActionResult<TaskDetailDto>> Get(Guid id)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+
+        var task = await _taskService.GetAsync(id, userId, IsAdmin);
+        if (task is null) return NotFound();
+        return Ok(task);
+    }
+
+    [HttpPost]
+    public async Task<ActionResult> Create(CreateTaskRequest request)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+
+        try
+        {
+            var id = await _taskService.CreateAsync(userId, IsAdmin, request);
+            return CreatedAtAction(nameof(Get), new { id }, null);
+        }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        catch (UnauthorizedAccessException) { return Forbid(); }
+    }
+
+    [HttpPut("{id}")]
+    public async Task<IActionResult> Update(Guid id, UpdateTaskRequest request)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+
+        try
+        {
+            await _taskService.UpdateAsync(id, userId, IsAdmin, request);
+            return NoContent();
+        }
+        catch (KeyNotFoundException) { return NotFound(); }
+        catch (UnauthorizedAccessException) { return Forbid(); }
+    }
+
+    [HttpPatch("{id}/status")]
+    public async Task<IActionResult> ChangeStatus(Guid id, ChangeTaskStatusRequest request)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+
+        try
+        {
+            await _taskService.ChangeStatusAsync(id, userId, IsAdmin, request);
+            return NoContent();
+        }
+        catch (KeyNotFoundException) { return NotFound(); }
+        catch (UnauthorizedAccessException) { return Forbid(); }
+    }
+
+    [HttpDelete("{id}")]
+    public async Task<IActionResult> Delete(Guid id)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+
+        try
+        {
+            await _taskService.DeleteAsync(id, userId, IsAdmin);
+            return NoContent();
+        }
+        catch (KeyNotFoundException) { return NotFound(); }
+        catch (UnauthorizedAccessException) { return Forbid(); }
+    }
+
+    // ==================== Checklist ====================
+
+    [HttpPost("{id}/checklist")]
+    public async Task<ActionResult<TaskChecklistItemDto>> AddChecklistItem(Guid id, AddChecklistItemRequest request)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+        try
+        {
+            var item = await _taskService.AddChecklistItemAsync(id, userId, IsAdmin, request);
+            return Ok(item);
+        }
+        catch (KeyNotFoundException) { return NotFound(); }
+        catch (UnauthorizedAccessException) { return Forbid(); }
+    }
+
+    [HttpPatch("{id}/checklist/{itemId}")]
+    public async Task<IActionResult> ToggleChecklistItem(Guid id, Guid itemId, ToggleChecklistItemRequest request)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+        try
+        {
+            await _taskService.ToggleChecklistItemAsync(id, itemId, userId, IsAdmin, request);
+            return NoContent();
+        }
+        catch (KeyNotFoundException) { return NotFound(); }
+        catch (UnauthorizedAccessException) { return Forbid(); }
+    }
+
+    [HttpDelete("{id}/checklist/{itemId}")]
+    public async Task<IActionResult> DeleteChecklistItem(Guid id, Guid itemId)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+        try
+        {
+            await _taskService.DeleteChecklistItemAsync(id, itemId, userId, IsAdmin);
+            return NoContent();
+        }
+        catch (KeyNotFoundException) { return NotFound(); }
+        catch (UnauthorizedAccessException) { return Forbid(); }
+    }
+
+    // ==================== Comments ====================
+
+    [HttpPost("{id}/comments")]
+    public async Task<ActionResult<TaskCommentDto>> AddComment(Guid id, AddCommentRequest request)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+        try
+        {
+            var comment = await _taskService.AddCommentAsync(id, userId, IsAdmin, request);
+            return Ok(comment);
+        }
+        catch (KeyNotFoundException) { return NotFound(); }
+        catch (UnauthorizedAccessException) { return Forbid(); }
+    }
+
+    [HttpPut("{id}/comments/{commentId}")]
+    public async Task<IActionResult> UpdateComment(Guid id, Guid commentId, UpdateCommentRequest request)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+        try
+        {
+            await _taskService.UpdateCommentAsync(id, commentId, userId, IsAdmin, request);
+            return NoContent();
+        }
+        catch (KeyNotFoundException) { return NotFound(); }
+        catch (UnauthorizedAccessException) { return Forbid(); }
+    }
+
+    [HttpDelete("{id}/comments/{commentId}")]
+    public async Task<IActionResult> DeleteComment(Guid id, Guid commentId)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+        try
+        {
+            await _taskService.DeleteCommentAsync(id, commentId, userId, IsAdmin);
+            return NoContent();
+        }
+        catch (KeyNotFoundException) { return NotFound(); }
+        catch (UnauthorizedAccessException) { return Forbid(); }
+    }
+
+    // ==================== Attachments ====================
+
+    [HttpPost("{id}/attachments")]
+    [RequestSizeLimit(20 * 1024 * 1024)]
+    public async Task<ActionResult<TaskAttachmentDto>> AddAttachment(Guid id, IFormFile file)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+
+        if (file is null || file.Length == 0)
+            return BadRequest(new { message = "فایل ارسال نشده است" });
+
+        try
+        {
+            await using var stream = file.OpenReadStream();
+            var dto = await _taskService.AddAttachmentAsync(id, userId, IsAdmin, stream, file.FileName, file.ContentType, file.Length);
+            return Ok(dto);
+        }
+        catch (KeyNotFoundException) { return NotFound(); }
+        catch (UnauthorizedAccessException) { return Forbid(); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+    }
+
+    [HttpDelete("{id}/attachments/{attachmentId}")]
+    public async Task<IActionResult> DeleteAttachment(Guid id, Guid attachmentId)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+        try
+        {
+            await _taskService.DeleteAttachmentAsync(id, attachmentId, userId, IsAdmin);
+            return NoContent();
+        }
+        catch (KeyNotFoundException) { return NotFound(); }
+        catch (UnauthorizedAccessException) { return Forbid(); }
+    }
+
+    [HttpGet("{id}/attachments/{attachmentId}/download")]
+    public async Task<IActionResult> DownloadAttachment(Guid id, Guid attachmentId)
+    {
+        var userId = CurrentUserId;
+        if (userId is null) return Unauthorized();
+
+        var info = await _taskService.GetAttachmentAsync(id, attachmentId, userId, IsAdmin);
+        if (info is null) return NotFound();
+
+        var (relativePath, fileName, contentType) = info.Value;
+        var cleaned = relativePath.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
+        var env = HttpContext.RequestServices.GetRequiredService<IWebHostEnvironment>();
+        var fullPath = Path.Combine(env.WebRootPath ?? "wwwroot", cleaned);
+
+        if (!System.IO.File.Exists(fullPath)) return NotFound();
+
+        return PhysicalFile(fullPath, contentType, fileName);
+    }
+}

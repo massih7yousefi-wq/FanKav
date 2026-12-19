@@ -1,0 +1,22 @@
+﻿# .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+
+# Node.js / TypeScript
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+
+# Environment
+.env
+.env.local
+appsettings.Development.json
+
+# IDE
+.idea/
+.vscode/
+*.swp
